@@ -17,10 +17,10 @@
 import asyncio
 import binascii
 import hashlib
+import io
 import ipaddress
 import json
 import logging
-import mimetypes
 import os
 import re
 import socket
@@ -56,6 +56,9 @@ from omemo.types import JSONType
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import httpx
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from httprint import Httprint
 
 
 logger = logging.getLogger(__name__)
@@ -71,6 +74,8 @@ class LibraryLogFilter(logging.Filter):
 MAX_FILE_SIZE = 50 * 1024 * 1024
 RECONNECT_DELAY = 5
 HTTP_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
+AVATAR_IQ_TIMEOUT = 20.0
+MAX_AVATAR_BYTES = 4096
 
 
 class JsonOmemoStorage(Storage):
@@ -265,28 +270,78 @@ def decrypt_xep0454_payload(params: str, encrypted_content: bytes) -> bytes:
     return AESGCM(key).decrypt(iv, encrypted_content, None)
 
 
-def parseopt(optstr: str) -> dict:
-    if not optstr:
-        return {}
-    options = {}
-    for option in optstr.lower().split():
-        match option:
-            case "single" | "one":
-                options["sides"] = "one-sided"
-            case "long" | "2l" | "2long" | "twol" | "duplex" | "two":
-                options["sides"] = "two-sided-long-edge"
-            case "short" | "2s" | "2short" | "twos":
-                options["sides"] = "two-sided-short-edge"
-            case "a3" | "a4" | "a5":
-                options["media"] = option.upper()
-            case "mono" | "gray" | "black" | "bw":
-                options["color"] = "false"
-            case "color" | "col" | "rgb" | "cmyk":
-                options["color"] = "true"
-            case _:
-                if option.isnumeric():
-                    options["copies"] = int(option)
-    return options
+def split_message_body(body: str) -> tuple[str, str]:
+    url, separator, options = body.partition("\n")
+    return url.removesuffix("\r"), options if separator else ""
+
+
+def parse_xmpp_address(host: str, port: str) -> Optional[tuple[str, int]]:
+    host = host.strip()
+    port = port.strip()
+    if not host:
+        if port:
+            raise ValueError("XMPP_PORT requires XMPP_HOST")
+        return None
+    try:
+        number = int(port) if port else 5222
+    except ValueError as error:
+        raise ValueError("XMPP_PORT must be an integer between 1 and 65535") from error
+    if not 1 <= number <= 65535:
+        raise ValueError("XMPP_PORT must be an integer between 1 and 65535")
+    return host, number
+
+
+def load_bot_icon(data_dir: Path, bot_icon: str) -> Optional[tuple[bytes, str]]:
+    data_dir = data_dir.resolve()
+    name = bot_icon.strip()
+    icon = data_dir / (name or "icon.png")
+    if not name and not icon.exists() and not icon.is_symlink():
+        return None
+    try:
+        icon = icon.resolve(strict=True)
+    except FileNotFoundError as error:
+        raise ValueError("BOT_ICON does not name an existing file") from error
+    if not icon.is_relative_to(data_dir):
+        raise ValueError("BOT_ICON must resolve inside the data directory")
+    if not icon.is_file():
+        raise ValueError("BOT_ICON must point to an image file")
+    try:
+        with Image.open(icon) as source:
+            image = ImageOps.exif_transpose(source).convert("RGBA")
+            for size in (96, 80, 64):
+                resized = ImageOps.contain(
+                    image, (size, size), Image.Resampling.LANCZOS
+                )
+                if min(resized.size) < 64:
+                    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+                    canvas.paste(
+                        resized,
+                        ((size - resized.width) // 2, (size - resized.height) // 2),
+                    )
+                    resized = canvas
+                colors_to_try = (128, 64, 32) if size > 64 else (128, 64, 32, 16, 8, 4, 2)
+                for colors in colors_to_try:
+                    indexed = resized.quantize(
+                        colors=colors, method=Image.Quantize.FASTOCTREE
+                    )
+                    buffer = io.BytesIO()
+                    indexed.save(buffer, format="PNG", optimize=True)
+                    content = buffer.getvalue()
+                    if len(content) <= MAX_AVATAR_BYTES:
+                        return content, "image/png"
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as error:
+        raise ValueError("BOT_ICON must be a readable image") from error
+    raise ValueError(
+        "BOT_ICON could not fit the avatar size limit at a minimum of 64x64 pixels"
+    )
+
+
+def format_iq_error(error: Exception) -> str:
+    if isinstance(error, IqError):
+        return error.format()
+    if isinstance(error, IqTimeout):
+        return error.format()
+    return str(error)
 
 
 class HttprintXmppBot(ClientXMPP):
@@ -301,12 +356,14 @@ class HttprintXmppBot(ClientXMPP):
         password,
         httprint_host,
         data_dir: Optional[Path] = None,
+        bot_icon: str = "",
     ):
         super().__init__(jid, password)
 
-        self.httprint_host = httprint_host.rstrip("/")
+        self.httprint = Httprint(httprint_host)
         if data_dir is None:
             data_dir = Path(__file__).resolve().parent / "data"
+        self.bot_icon = load_bot_icon(data_dir, bot_icon)
         self.omemo_storage = JsonOmemoStorage(data_dir)
         self._encrypted_reply_lock = asyncio.Lock()
         self.custom_address = None
@@ -327,6 +384,57 @@ class HttprintXmppBot(ClientXMPP):
             name="log-omemo-fingerprint",
         )
         task.add_done_callback(self._log_omemo_fingerprint_failure)
+        if self.bot_icon is not None:
+            avatar_task = self.loop.create_task(
+                self.publish_bot_avatar(), name="publish-bot-avatar"
+            )
+            avatar_task.add_done_callback(self._log_avatar_failure)
+
+    async def publish_bot_avatar(self) -> None:
+        if self.bot_icon is None:
+            return
+        content, content_type = self.bot_icon
+        avatar = self["xep_0084"]
+        try:
+            await avatar.publish_avatar(content, timeout=AVATAR_IQ_TIMEOUT)
+            await avatar.publish_avatar_metadata({
+                "id": avatar.generate_id(content),
+                "type": content_type,
+                "bytes": len(content),
+            }, timeout=AVATAR_IQ_TIMEOUT)
+            logger.info("Published XMPP user avatar")
+        except (IqError, IqTimeout) as error:
+            logger.warning(
+                "Could not publish XMPP user avatar: %s", format_iq_error(error)
+            )
+
+        try:
+            vcard = await self["xep_0054"].get_vcard(
+                self.boundjid.bare, timeout=AVATAR_IQ_TIMEOUT
+            )
+            photo = vcard["vcard_temp"]["PHOTO"]
+            if photo["BINVAL"] != content or photo["TYPE"] != content_type:
+                await self["xep_0153"].set_avatar(
+                    avatar=content, mtype=content_type, timeout=AVATAR_IQ_TIMEOUT
+                )
+                logger.info("Published XMPP vCard avatar")
+            else:
+                logger.debug("XMPP vCard avatar is already current")
+        except (IqError, IqTimeout, ValueError) as error:
+            logger.warning(
+                "Could not publish XMPP vCard avatar: %s", format_iq_error(error)
+            )
+
+    @staticmethod
+    def _log_avatar_failure(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(
+                "Could not initialize XMPP avatar",
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
     async def log_own_omemo_fingerprint(self) -> None:
         plugin = cast(HttprintOmemoPlugin, self["xep_0384"])
@@ -383,19 +491,29 @@ class HttprintXmppBot(ClientXMPP):
             return None
         mtype = cast(Literal["chat", "normal"], mtype)
 
+        if mto.bare == self.boundjid.bare:
+            logger.debug("Ignoring message from own XMPP account")
+            return None
+
         message_body = msg['body'] or ""
         plugin = cast(HttprintOmemoPlugin, self['xep_0384'])
+        encrypted = bool(plugin.is_encrypted(msg))
+        attachment_url = "" if encrypted else msg["oob"]["url"] or ""
+        if not message_body and not attachment_url:
+            return None
+
+        logger.info("Message received from %s", mto.bare)
+
         reply: str
         reply_encrypted = False
-        if not plugin.is_encrypted(msg):
-            attachment_url = msg["oob"]["url"] or ""
+        if not encrypted:
             filename_hint = msg["oob"]["desc"] or None
             if not attachment_url:
-                match = re.fullmatch(r"(https?://[^\s]+)", message_body)
+                url, options_text = split_message_body(message_body)
+                match = re.fullmatch(r"(https?://[^\s]+)", url)
                 if not match:
                     return None
-                attachment_url = match.group(1)
-                options_text = message_body.replace(attachment_url, " ")
+                attachment_url = url
             else:
                 options_text = message_body
             try:
@@ -407,7 +525,7 @@ class HttprintXmppBot(ClientXMPP):
                     len(content),
                 )
                 reply = await self.upload_attachment(
-                    filename, content, parseopt(options_text)
+                    filename, content, options_text
                 )
                 logger.debug(
                     "Attachment upload completed (%d bytes)",
@@ -420,9 +538,6 @@ class HttprintXmppBot(ClientXMPP):
                     "attachment. Please try again later."
                 )
         else:
-            if not message_body:
-                return None
-
             reply_encrypted = True
             try:
                 decrypted_msg, _ = await plugin.decrypt_message(msg)
@@ -431,8 +546,9 @@ class HttprintXmppBot(ClientXMPP):
                 if not body:
                     return None
 
+                encrypted_url, options_text = split_message_body(body)
                 match = re.fullmatch(
-                    r"aesgcm://([^#]+)#([0-9A-Fa-f]+)", body
+                    r"aesgcm://([^#]+)#([0-9A-Fa-f]+)", encrypted_url
                 )
                 if not match:
                     return None
@@ -471,7 +587,7 @@ class HttprintXmppBot(ClientXMPP):
 
                 if content is not None:
                     reply = await self.upload_attachment(
-                        filename, content, parseopt("")
+                        filename, content, options_text
                     )
                     logger.debug(
                         "Decrypted attachment upload completed (%d bytes)",
@@ -565,62 +681,10 @@ class HttprintXmppBot(ClientXMPP):
         logger.info("Attachment %s received", filename)
         return filename, bytes(content)
 
-    async def upload_attachment(
-        self, filename: str, content: bytes, options: Optional[dict] = None
-    ) -> str:
-        url = f"{self.httprint_host.rstrip('/')}/api/upload"
-        content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-        async with httpx.AsyncClient(
-            timeout=HTTP_TIMEOUT,
-            trust_env=False,
-        ) as client:
-            logger.debug("HTTP POST /api/upload started (%d file bytes)", len(content))
-            try:
-                response = await client.post(
-                    url,
-                    files={"file": (filename, content, content_type)},
-                    params=options or {},
-                )
-            except httpx.HTTPError as error:
-                logger.warning("HTTP POST /api/upload failed: %s", error)
-                raise
-
-            logger.debug(
-                "HTTP POST /api/upload returned %d (%d file bytes)",
-                response.status_code,
-                len(content),
-            )
-            if response.is_error:
-                try:
-                    error_body = response.json()
-                except ValueError:
-                    error_body = None
-
-                if isinstance(error_body, dict):
-                    detail = error_body.get("message") or error_body.get("error")
-                else:
-                    detail = None
-                if not isinstance(detail, str) or not detail.strip():
-                    detail = response.text.strip()[:1000]
-                if not detail:
-                    detail = "The server did not provide any details."
-
-                logger.error(
-                    "Upload API rejected %s with HTTP %s: %s",
-                    filename,
-                    response.status_code,
-                    detail,
-                )
-                result = {"error": True, "message": detail}
-            else:
-                response.raise_for_status()
-                result = response.json()
-                if not isinstance(result, dict):
-                    raise ValueError("Unexpected upload response format")
-
-        icon = "❌" if result.get("error") else "✅"
-        message = result.get("message") or "Upload completed"
-        return f"{icon} {message}"
+    async def upload_attachment(self, filename: str, content: bytes, options: str) -> str:
+        return await asyncio.to_thread(
+            self.httprint.upload, filename, io.BytesIO(content), options
+        )
 
 
     async def send_reply(
@@ -704,17 +768,24 @@ class HttprintXmppBot(ClientXMPP):
 
 
 async def run_xmpp(
-    jid: str, password: str, httprint_host: str, data_dir: Path
+    jid: str, password: str, httprint_host: str, data_dir: Path,
+    address: Optional[tuple[str, int]] = None,
+    bot_icon: str = "",
 ) -> None:
-    xmpp = HttprintXmppBot(jid, password, httprint_host, data_dir)
+    xmpp = HttprintXmppBot(jid, password, httprint_host, data_dir, bot_icon)
     xmpp.register_plugin("xep_0030")
     xmpp.register_plugin("xep_0199")
     xmpp.register_plugin("xep_0066")
+    xmpp.register_plugin("xep_0153")
+    xmpp.register_plugin("xep_0084")
     xmpp.register_plugin("xep_0380")
     xmpp.register_plugin("xep_0384")
 
     try:
-        await xmpp.connect()
+        if address is None:
+            await xmpp.connect()
+        else:
+            await xmpp.connect(*address)
     except OSError:
         logger.exception("Initial XMPP connection failed")
         xmpp.on_disconnected("initial connection failed")
@@ -730,6 +801,9 @@ if __name__ == '__main__':
     HTTPRINT_HOST = os.environ.get("HTTPRINT_HOST", "http://httprint:7777")
     XMPP_JID = os.environ.get("XMPP_JID", os.environ.get("XMPP_USERNAME", ""))
     XMPP_PASSWORD = os.environ.get("XMPP_PASSWORD", "")
+    xmpp_address = parse_xmpp_address(
+        os.environ.get("XMPP_HOST", ""), os.environ.get("XMPP_PORT", "")
+    )
 
     if not XMPP_JID or not XMPP_PASSWORD:
         raise ValueError("XMPP_JID and XMPP_PASSWORD must be configured")
@@ -740,4 +814,9 @@ if __name__ == '__main__':
             Path(__file__).resolve().parent / "data",
         )
     )
-    asyncio.run(run_xmpp(XMPP_JID, XMPP_PASSWORD, HTTPRINT_HOST, data_dir))
+    asyncio.run(
+        run_xmpp(
+            XMPP_JID, XMPP_PASSWORD, HTTPRINT_HOST, data_dir, xmpp_address,
+            os.environ.get("BOT_ICON", ""),
+        )
+    )
