@@ -1,0 +1,7 @@
+.git
+.venv
+.env
+__pycache__
+*.py[cod]
+app/data/
+app/omemo/

@@ -1,0 +1,3 @@
+slixmpp==1.12.0
+slixmpp-omemo==2.2.0
+httpx
