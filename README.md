@@ -32,7 +32,6 @@ volumes:
 * `BOT_ICON` optionally names an image inside the OMEMO data directory (`app/data` by default, or `OMEMO_DATA_DIR`). Absolute paths and symlinks must resolve inside that directory. If omitted, `icon.png` is used when present; otherwise the existing avatar is preserved. Restart the bot after changing the image.
 * `HTTPRINT_HOST` is your httprint server's URI/URL. If run in the same docker-compose stack, name your httprint service `httprint` and omit this env var.
 
-
 This implementation currently supports legacy OMEMO (`eu.siacs.conversations.axolotl`) and XEP-0454 encrypted media (`aesgcm://`). OMEMO 2 (`urn:xmpp:omemo:2`) is not supported by the current Slixmpp OMEMO plugin.
 
 Send an attachment using XEP-0066, a direct URL, or an encrypted XEP-0454 link using an XMPP client that supports OMEMO. Optionally add print options on a second message-body line:

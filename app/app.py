@@ -24,7 +24,9 @@ import logging
 import os
 import re
 import socket
-import tempfile
+import sqlite3
+import stat
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Literal, Optional, cast
 from urllib.parse import unquote, urlsplit
@@ -51,6 +53,7 @@ from omemo import (
     TrustDecisionFailed,
 )
 from omemo.identity_key_pair import IdentityKeyPair
+from omemo.storage import Maybe, StorageException
 from omemo.types import JSONType
 
 from cryptography.exceptions import InvalidTag
@@ -78,13 +81,11 @@ AVATAR_IQ_TIMEOUT = 20.0
 MAX_AVATAR_BYTES = 4096
 
 
-class JsonOmemoStorage(Storage):
+class SqliteOmemoStorage(Storage):
     def __init__(self, data_dir: Path):
-        super().__init__()
+        super().__init__(disable_cache=True)
         self.data_dir = Path(data_dir)
-        self.storage_path = self.data_dir / "omemo.json"
-        self.key_path = self.data_dir / "omemo-keys.json"
-        self.device_path = self.data_dir / "omemo-devices.json"
+        self.storage_path = self.data_dir / "omemo.sqlite3"
         self._write_lock = asyncio.Lock()
 
         if self.data_dir.is_symlink():
@@ -92,102 +93,78 @@ class JsonOmemoStorage(Storage):
         self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.data_dir, 0o700)
 
-        self._data = self._load_storage()
-
-    @staticmethod
-    def _validate_data(path: Path, data: object) -> dict[str, JSONType]:
-        if not isinstance(data, dict) or not all(isinstance(key, str) for key in data):
-            raise ValueError(f"Invalid OMEMO storage format in {path}")
-        return data
-
-    def _read_data(self, path: Path) -> Optional[dict[str, JSONType]]:
-        if path.is_symlink():
-            raise ValueError(f"OMEMO storage must not be a symbolic link: {path}")
+        flags = os.O_RDWR | os.O_NOFOLLOW
         try:
-            with path.open(encoding="utf-8") as storage_file:
-                data = self._validate_data(path, json.load(storage_file))
-        except FileNotFoundError:
-            return None
-        os.chmod(path, 0o600)
-        return data
+            descriptor = os.open(self.storage_path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+            created = True
+        except FileExistsError:
+            descriptor = os.open(self.storage_path, flags)
+            created = False
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError("OMEMO SQLite storage must be a regular file")
+            os.fchmod(descriptor, 0o600)
+        finally:
+            os.close(descriptor)
 
-    def _load_storage(self) -> dict[str, JSONType]:
-        data = self._read_data(self.storage_path)
-        split_data = [
-            (path, self._read_data(path))
-            for path in (self.key_path, self.device_path)
-        ]
-        combined_data = {} if data is None else data
-
-        for path, partition in split_data:
-            if partition is None:
-                continue
-            for key, value in partition.items():
-                if key in combined_data and combined_data[key] != value:
-                    raise ValueError(
-                        f"Conflicting OMEMO storage entries in {self.storage_path} and {path}"
+        with closing(self._connect()) as connection:
+            if created:
+                with connection:
+                    connection.execute(
+                        "CREATE TABLE omemo_state (key TEXT PRIMARY KEY NOT NULL, "
+                        "value TEXT NOT NULL)"
                     )
-                combined_data[key] = value
+                    connection.execute("PRAGMA user_version = 1")
+            elif connection.execute("PRAGMA user_version").fetchone()[0] != 1:
+                raise ValueError("Unrecognized OMEMO SQLite storage version")
+            connection.execute("SELECT key, value FROM omemo_state LIMIT 0")
 
-        if data is None or any(partition is not None for _, partition in split_data):
-            self._write_data(self.storage_path, combined_data)
-            if self._read_data(self.storage_path) != combined_data:
-                raise OSError("OMEMO storage migration verification failed.")
-            for path, partition in split_data:
-                if partition is not None:
-                    path.unlink()
-            directory_fd = os.open(self.data_dir, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+    def _connect(self) -> sqlite3.Connection:
+        uri = self.storage_path.resolve().as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, timeout=30, uri=True)
+        connection.execute("PRAGMA synchronous = FULL")
+        return connection
 
-        return combined_data
+    def _load_sync(self, key: str) -> Optional[tuple[JSONType]]:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT value FROM omemo_state WHERE key = ?", (key,)
+            ).fetchone()
+        return None if row is None else (json.loads(row[0]),)
 
-    async def _load(self, key: str):
-        if key in self._data:
-            return Just(self._data[key])
-        return Nothing()
+    async def _load(self, key: str) -> Maybe[JSONType]:
+        try:
+            row = await asyncio.to_thread(self._load_sync, key)
+        except (sqlite3.Error, OSError, ValueError) as error:
+            raise StorageException("Could not read OMEMO SQLite storage") from error
+        return Nothing() if row is None else Just(row[0])
+
+    def _store_sync(self, key: str, value: JSONType) -> None:
+        encoded = json.dumps(value, ensure_ascii=True, allow_nan=False)
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "INSERT INTO omemo_state (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, encoded),
+            )
 
     async def _store(self, key: str, value: JSONType) -> None:
-        async with self._write_lock:
-            updated = {**self._data, key: value}
-            await asyncio.to_thread(self._write_data, self.storage_path, updated)
-            self._data = updated
+        try:
+            async with self._write_lock:
+                await asyncio.to_thread(self._store_sync, key, value)
+        except (sqlite3.Error, OSError, TypeError, ValueError) as error:
+            raise StorageException("Could not write OMEMO SQLite storage") from error
+
+    def _delete_sync(self, key: str) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("DELETE FROM omemo_state WHERE key = ?", (key,))
 
     async def _delete(self, key: str) -> None:
-        async with self._write_lock:
-            if key not in self._data:
-                return
-            updated = {item: value for item, value in self._data.items() if item != key}
-            await asyncio.to_thread(self._write_data, self.storage_path, updated)
-            self._data = updated
-
-    def _write_data(self, path: Path, data: dict[str, JSONType]) -> None:
-        if path.is_symlink():
-            raise ValueError(f"OMEMO storage must not be a symbolic link: {path}")
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(path.parent, 0o700)
-        descriptor, temporary_path = tempfile.mkstemp(
-            dir=path.parent, prefix=f".{path.name}."
-        )
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as storage_file:
-                os.fchmod(storage_file.fileno(), 0o600)
-                json.dump(data, storage_file, indent=2)
-                storage_file.flush()
-                os.fsync(storage_file.fileno())
-            os.replace(temporary_path, path)
-            directory_fd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-        finally:
-            try:
-                os.unlink(temporary_path)
-            except FileNotFoundError:
-                pass
+            async with self._write_lock:
+                await asyncio.to_thread(self._delete_sync, key)
+        except (sqlite3.Error, OSError) as error:
+            raise StorageException("Could not delete from OMEMO SQLite storage") from error
 
 
 class HttprintOmemoPlugin(slixmpp_omemo.XEP_0384):
@@ -345,7 +322,7 @@ def format_iq_error(error: Exception) -> str:
 
 
 class HttprintXmppBot(ClientXMPP):
-    omemo_storage: JsonOmemoStorage
+    omemo_storage: SqliteOmemoStorage
 
     eme_ns = 'eu.siacs.conversations.axolotl'
     cmd_prefix = '!'
@@ -364,7 +341,7 @@ class HttprintXmppBot(ClientXMPP):
         if data_dir is None:
             data_dir = Path(__file__).resolve().parent / "data"
         self.bot_icon = load_bot_icon(data_dir, bot_icon)
-        self.omemo_storage = JsonOmemoStorage(data_dir)
+        self.omemo_storage = SqliteOmemoStorage(data_dir)
         self._encrypted_reply_lock = asyncio.Lock()
         self.custom_address = None
         self._reconnect_handle = None
